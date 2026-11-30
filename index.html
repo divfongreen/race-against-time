@@ -1,0 +1,891 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<title>Гонка со временем</title>
+<style>
+  body { display: flex; flex-direction: column; align-items: center; justify-content: center; height: 100vh; margin: 0; background: #0b0b12; color: #cdd6f4; font-family: sans-serif; }
+  canvas { border: 3px solid #89b4fa; border-radius: 6px; box-shadow: 0 10px 35px rgba(0,0,0,0.8); }
+  #hud { width: 800px; display: flex; justify-content: space-between; font-size: 18px; font-weight: bold; margin-bottom: 10px; }
+  p { color: #a6adc8; font-size: 13px; }
+</style>
+</head>
+<body>
+<div id="hud">
+  <span id="timer">Время: 30.0 с</span>
+  <span id="biome">Мир: Зеленая долина</span>
+  <span id="dist">Дистанция: 0 м | Рекорд: 0 м</span>
+</div>
+<canvas id="game" width="800" height="400"></canvas>
+<p>A/D или Стрелки — бег | Пробел / W / Вверх / ЛКМ — двойной прыжок | Звезда: 10с ускорения и стоп-таймер | PAUSE — пауза | R — рестарт</p>
+<script>
+const canvas = document.getElementById('game'), ctx = canvas.getContext('2d');
+const VIEW_W = 800, VIEW_H = 400;
+function fitCanvas() {
+  const dpr = Math.max(1, window.devicePixelRatio || 1);
+  canvas.width = Math.round(VIEW_W * dpr);
+  canvas.height = Math.round(VIEW_H * dpr);
+  canvas.style.width = VIEW_W + 'px';
+  canvas.style.height = VIEW_H + 'px';
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+fitCanvas();
+window.addEventListener('resize', fitCanvas);
+const timerEl = document.getElementById('timer'), biomeEl = document.getElementById('biome'), distEl = document.getElementById('dist');
+
+const BIOMES = [
+  { name: 'Зеленая долина', s1: '#3b82f6', s2: '#93c5fd', hill: '#2563eb', gnd: '#78350f', top: '#22c55e', grav: 0.6 },
+  { name: 'Огненный закат', s1: '#7c2d12', s2: '#fb923c', hill: '#9a3412', gnd: '#451a03', top: '#f97316', grav: 0.65 },
+  { name: 'Кибер-неон', s1: '#090d16', s2: '#1e1b4b', hill: '#312e81', gnd: '#0f172a', top: '#38bdf8', grav: 0.58 },
+  { name: 'Луна', s1: '#020617', s2: '#3f4b5e', hill: '#475569', gnd: '#1e293b', top: '#cbd5e1', grav: 0.38, stars: true },
+  { name: 'Снежные пики', s1: '#0c4a6e', s2: '#7dd3fc', hill: '#155e75', gnd: '#1e293b', top: '#e2e8f0', grav: 0.62, ice: true }
+];
+
+let keys = {}, camX = 0, camY = 0, shake = 0, timeLeft = 30.0, maxDist = 0, bestDist = 0, gameState = 'playing', deathReason = '', combo = 0, paused = false;
+let boss = null, bossFight = false, bossCheckpoint = null, nextBossAt = 1000;
+let cursorX = 0, cursorY = 350, skyCursorX = 350, lastJumperX = -10000, lastTime = performance.now(), animTick = 0, inSecret = false, secretTimer = 0, savedState = null, boostTimer = 0;
+const player = { x: 60, y: 200, w: 28, h: 38, vx: 0, vy: 0, speed: 5.2, jump: -11.5, grounded: false, groundType: null, jumpsLeft: 2, facing: 1, sx: 1, sy: 1, trail: [] };
+const isBoosted = () => boostTimer > 0 && !inSecret;
+let platforms = [], coins = [], stars = [], enemies = [], portals = [], popups = [], particles = [], rocks = [], snowballs = [], helmets = [];
+let hasHelmet = false, invuln = 0, helmetFly = null;
+const rand = (a, b) => Math.floor(Math.random() * (b - a + 1)) + a;
+const COMBO_BONUS = [2, 8, 15, 30];
+const bgClouds = Array.from({length: 8}, () => ({ x: Math.random()*900, y: Math.random()*160 - 40, w: rand(60, 130), spd: 0.15 + Math.random()*0.15 }));
+
+try { bestDist = Number(localStorage.getItem('mario_best_dist')) || 0; } catch (e) {}
+const getBiome = () => bossFight ? BIOMES[4] : inSecret ? { name: 'ТАЙНОЕ ИЗМЕРЕНИЕ', s1: '#1e1b4b', s2: '#581c87', hill: '#4c1d95', gnd: '#3b0764', top: '#e879f9', grav: 0.42 } : BIOMES[Math.floor(maxDist / 200) % BIOMES.length];
+const worldAt = x => Math.max(0, Math.floor((x - 60) / 30 / 200)) % BIOMES.length;
+const WORLD_DENSITY = [0, 0.25, 0.5, 0.75, 1];
+const ENEMY_RATE = 0.6; // общий множитель плотности врагов
+function spawnParticles(x, y, color, count, spd = 4) {
+  for (let i = 0; i < count; i++) {
+    const a = Math.random() * Math.PI * 2, s = Math.random() * spd + 1;
+    particles.push({ x, y, vx: Math.cos(a)*s, vy: Math.sin(a)*s - 1.5, life: rand(18, 35), maxLife: 35, color, size: rand(3, 6) });
+  }
+}
+
+function addTime(sec, x, y, label) {
+  timeLeft += sec;
+  popups.push({ text: (label ? label + ' ' : '') + '+' + sec + 'с', x, y, life: 45 });
+}
+
+function saveRecord() {
+  try {
+    const saved = Number(localStorage.getItem('mario_best_dist')) || 0;
+    if (bestDist > saved) localStorage.setItem('mario_best_dist', bestDist);
+  } catch (e) {}
+}
+
+function enterSecretRoom() {
+  inSecret = true; secretTimer = 6.0; shake = 10;
+  spawnParticles(player.x + 14, player.y + 19, '#e879f9', 25, 6);
+  savedState = { px: player.x + 80, py: 120, camX, camY, cursorX, skyCursorX, platforms: [...platforms], coins: [...coins], stars: [...stars], enemies: [...enemies], portals: [...portals], rocks: [...rocks], snowballs: [...snowballs], helmets: [...helmets] };
+  platforms = [{ x: -100, y: 350, w: 2600, h: 60, type: 'ground', baseY: 350, moveAmp: 0, phase: 0, falling: false, timer: 0 }];
+  coins = []; stars = []; enemies = []; portals = []; rocks = []; snowballs = []; helmets = [];
+  for (let i = 0; i < 12; i++) {
+    const px = 220 + i * 170, py = 240 - (i % 3) * 65;
+    platforms.push({ x: px, y: py, w: 95, h: 18, type: 'solid', baseY: py, moveAmp: 0, phase: 0, falling: false, timer: 0 });
+    coins.push({ x: px + 40, y: py - 30, val: 2, collected: false });
+  }
+  Object.assign(player, { x: 60, y: 260, vx: 0, vy: 0, jumpsLeft: 2, trail: [] });
+  camX = 0; camY = 0;
+}
+
+function exitSecretRoom() {
+  inSecret = false; shake = 8;
+  Object.assign(player, { x: savedState.px, y: savedState.py, vx: 0, vy: -6, jumpsLeft: 2, trail: [] });
+  camX = savedState.camX; camY = savedState.camY; cursorX = savedState.cursorX; skyCursorX = savedState.skyCursorX;
+  platforms = savedState.platforms; coins = savedState.coins; stars = savedState.stars; enemies = savedState.enemies; portals = savedState.portals; rocks = savedState.rocks; snowballs = savedState.snowballs; helmets = savedState.helmets;
+  popups.push({ text: 'ВОЗВРАТ В МИР!', x: player.x, y: player.y - 20, life: 60 });
+}
+function generateWorld() {
+  if (inSecret) return;
+  let safety = 0;
+  const diff = Math.min(1, maxDist / 800);
+  while (cursorX < camX + 1200 && safety < 50) {
+    safety++;
+    if (cursorX === 0) {
+      platforms.push({ x: 0, y: 350, w: 500, h: 50, type: 'ground', baseY: 350, moveAmp: 0, phase: 0, falling: false, timer: 0 });
+      cursorX = 500; cursorY = 350; continue;
+    }
+    const r = Math.random(), isSpring = r < 0.16, isMoving = !isSpring && r < 0.34, isFragile = !isSpring && !isMoving && r < 0.50;
+    const gap = rand(65, 135), maxClimb = isSpring ? 160 : 85;
+    const nextY = Math.max(170, Math.min(350, cursorY + rand(-maxClimb, 95)));
+    const nextW = isSpring ? 60 : (isFragile ? rand(85, 120) : rand(140, 380));
+    const nextX = cursorX + gap;
+    const world = worldAt(nextX);
+    const den = WORLD_DENSITY[world];
+
+    platforms.push({ x: nextX, y: nextY, w: nextW, h: nextY > 310 ? 400 - nextY : 22, type: isSpring ? 'spring' : (isFragile ? 'fragile' : (nextY > 310 ? 'ground' : 'solid')), baseY: nextY, moveAmp: isMoving ? rand(25, 45) : 0, phase: Math.random() * 6, falling: false, timer: 0 });
+
+    if (world === 4 && nextW > 120 && Math.random() < 0.18 && !enemies.some(e => e.kind === 'penguin' && Math.abs(e.x - nextX) < 500)) {
+      const iw = rand(90, 120);
+      const ix = nextX + rand(10, Math.max(10, nextW - iw));
+      const iy = nextY - rand(110, 180);
+      const icePlat = { x: ix, y: iy, w: iw, h: 16, type: 'ice', baseY: iy, moveAmp: 0, phase: 0, falling: false, timer: 0 };
+      platforms.push(icePlat);
+      enemies.push({ kind: 'penguin', x: icePlat.x + icePlat.w / 2 - 14, y: icePlat.y - 32, w: 28, h: 32, vx: 0.6, vy: 0, grounded: true, platform: icePlat, minX: icePlat.x + 4, maxX: icePlat.x + icePlat.w - 4 - 28, throwCd: rand(90, 200), windup: 0, facing: 1, alive: true });
+    }
+
+    if (!hasHelmet && nextW > 120 && Math.random() < 0.03) helmets.push({ x: nextX + nextW / 2 - 9, y: nextY - 26, w: 18, h: 16, collected: false });
+
+    if (world >= 1 && gap > (95 - den * 25) && Math.random() < (0.50 + den * 0.45) * ENEMY_RATE) {
+      const flyY = Math.min(cursorY, nextY) - 45;
+      enemies.push({ kind: 'flyer', x: cursorX + gap / 2 - 14, y: flyY, baseY: flyY, w: 28, h: 24, vx: -1.2 - diff * 0.8, phase: Math.random() * 6, minX: cursorX - 20, maxX: nextX + 20, alive: true });
+      if (gap > 105 && Math.random() < den * 0.65 * ENEMY_RATE) {
+        enemies.push({ kind: 'flyer', x: nextX - 10, y: flyY - 25, baseY: flyY - 25, w: 28, h: 24, vx: 1.2 + diff * 0.8, phase: Math.random() * 6, minX: cursorX, maxX: nextX + 40, alive: true });
+      }
+    }
+
+    if (!isSpring && !isMoving && !isFragile && nextW > 170 && Math.random() < (0.60 + den * 0.35) * ENEMY_RATE) {
+      const spd = 1.6 + Math.min(2.6, maxDist / 550);
+      const count = (nextW > 260 && Math.random() < (0.20 + den * 0.60) * ENEMY_RATE) ? 2 : 1;
+      for (let i = 0; i < count; i++) {
+        const zoneW = (nextW - 40) / count, minX = nextX + 10 + i * zoneW, maxX = minX + zoneW - 28;
+        const isSpiky = world >= 2 && Math.random() < (0.30 + den * 0.25) * ENEMY_RATE;
+        enemies.push({ kind: isSpiky ? 'spiky' : 'walker', x: (minX + maxX) / 2, y: nextY - 28, w: 28, h: 28, vx: i % 2 === 0 ? -spd : spd, minX, maxX, alive: true });
+      }
+    }
+
+    if (Math.random() > 0.55) coins.push({ x: cursorX + gap / 2, y: Math.min(cursorY, nextY) - 45, val: 1, collected: false });
+    else if (nextW > 180 && maxDist > 50 && boostTimer <= 0 && Math.random() < 0.05) stars.push({ x: nextX + nextW / 2 - 10, y: nextY - 34, collected: false });
+
+    cursorX = nextX + nextW;
+    cursorY = isSpring ? Math.max(170, nextY - 110) : nextY;
+  }
+
+  while (skyCursorX < camX + 1200) {
+    const sw = rand(100, 180), sy = rand(-180, 75);
+    platforms.push({ x: skyCursorX, y: sy, w: sw, h: 18, type: 'cloud', baseY: sy, moveAmp: 0, phase: 0, falling: false, timer: 0 });
+    const cloud = platforms[platforms.length - 1];
+    const skyWorld = worldAt(skyCursorX);
+    if (skyWorld !== 3) lastJumperX = -10000;
+    else if (cloud.y < 40) {
+      const nearJumper = enemies.some(e => e.kind === 'jumper' && Math.abs(e.x - skyCursorX) < 300);
+      if (!nearJumper && (skyCursorX - lastJumperX > 1200 || Math.random() < 0.25)) {
+        enemies.push({ kind: 'jumper', x: cloud.x + cloud.w / 2 - 14, y: cloud.y - 28, w: 28, h: 28, vx: 0.9, vy: 0, grounded: true, cloud: cloud, minX: cloud.x + 4, maxX: cloud.x + cloud.w - 4 - 28, jumpTimer: rand(120, 240), throwCd: rand(60, 180), windup: 0, alive: true });
+        lastJumperX = skyCursorX;
+      }
+    }
+    if (!hasHelmet && Math.random() < 0.03) helmets.push({ x: skyCursorX + sw / 2 - 9, y: sy - 26, w: 18, h: 16, collected: false });
+    if (Math.random() > 0.45) {
+      coins.push({ x: skyCursorX + sw / 2 - 7, y: sy - 28, val: 1, collected: false });
+      if (sw > 145 && Math.random() > 0.5) coins.push({ x: skyCursorX + sw / 2 + 25, y: sy - 28, val: 1, collected: false });
+    } else if (boostTimer <= 0 && Math.random() < 0.075) stars.push({ x: skyCursorX + sw / 2 - 10, y: sy - 32, collected: false });
+    if (skyCursorX > 700 && timeLeft < 45 && Math.random() < 0.055) portals.push({ x: skyCursorX + sw / 2 - 18, y: sy - 54, w: 36, h: 50, used: false });
+    skyCursorX += sw + rand(150, 270);
+  }
+
+  platforms = platforms.filter(p => p.x + p.w > camX - 250 && p.y < 460);
+  coins = coins.filter(c => !c.collected && c.x > camX - 250);
+  stars = stars.filter(s => !s.collected && s.x > camX - 250);
+  enemies = enemies.filter(e => e.alive && e.maxX > camX - 250);
+  portals = portals.filter(pt => !pt.used && pt.x > camX - 250);
+  rocks = rocks.filter(r => !r.dead && r.y < 470 && r.x > camX - 250);
+  snowballs = snowballs.filter(r => !r.dead && r.y < 470 && r.x > camX - 250);
+  helmets = helmets.filter(h => !h.collected && h.x > camX - 250);
+  popups = popups.filter(p => p.life > 0);
+}
+function dropRock(e) {
+  const rx = e.x + e.w / 2 - 6;
+  const ry = (e.cloud ? e.cloud.y + e.cloud.h : e.y + e.h) + 2;
+  rocks.push({ x: rx, y: ry, w: 12, h: 12, vx: 0, vy: 2, dead: false });
+  e.throwCd = 180;
+  spawnParticles(rx + 6, ry + 6, '#94a3b8', 8, 3);
+}
+
+function startJumperLeap(e) {
+  let best = null, bestD = 1e9;
+  for (let p of platforms) {
+    if (p.type !== 'cloud' || p === e.cloud) continue;
+    const tx = p.x + p.w / 2 - e.w / 2;
+    const dx = tx - e.x, dy = (p.y - e.h) - e.y;
+    if (Math.abs(dx) > 340 || Math.abs(dy) > 170) continue;
+    const d = dx * dx + dy * dy;
+    if (d < bestD) { bestD = d; best = { tx: tx, dy: dy }; }
+  }
+  const T = 36, g = 0.38;
+  e.vx = (best ? best.tx - e.x : 0) / T;
+  e.vy = ((best ? best.dy : 0) - g * T * (T + 1) / 2) / T;
+  e.grounded = false;
+  e.jumpTimer = rand(120, 220);
+}
+
+function updateJumper(e) {
+  e.throwCd = Math.max(0, e.throwCd - 1);
+  if (e.windup > 0) {
+    e.windup--;
+    if (e.windup === 0) dropRock(e);
+    return;
+  }
+  if (e.grounded) {
+    e.x += e.vx;
+    if (e.x < e.minX) { e.x = e.minX; e.vx = Math.abs(e.vx) || 0.9; }
+    if (e.x > e.maxX) { e.x = e.maxX; e.vx = -Math.abs(e.vx) || -0.9; }
+    e.jumpTimer--;
+    if (e.jumpTimer <= 0) { startJumperLeap(e); return; }
+    if (e.throwCd <= 0 && player.y > e.y + 40 && Math.abs(player.x - e.x) < 140) e.windup = 21;
+    return;
+  }
+  e.vy += 0.38;
+  e.x += e.vx;
+  e.y += e.vy;
+  if (e.vy >= 0) {
+    for (let p of platforms) {
+      if (p.type !== 'cloud') continue;
+      if (e.x + e.w > p.x && e.x < p.x + p.w && e.y + e.h >= p.y && e.y + e.h <= p.y + 12) {
+        e.y = p.y - e.h; e.vy = 0; e.grounded = true; e.cloud = p;
+        e.vx = 0.9 * (e.vx >= 0 ? 1 : -1);
+        e.minX = p.x + 4; e.maxX = Math.max(e.minX, p.x + p.w - 4 - e.w);
+        e.jumpTimer = rand(120, 220); e.throwCd = rand(60, 180);
+        return;
+      }
+    }
+  }
+  if (e.y > 460) e.alive = false;
+}
+
+function throwSnowball(e) {
+  const T = 50, g = 0.22;
+  const sx = e.x + e.w / 2 - 5, sy = e.y + 10;
+  const dx = (player.x + 14) - sx, dy = (player.y + 19) - sy;
+  const vx = Math.max(-9, Math.min(9, dx / T));
+  snowballs.push({ x: sx, y: sy, w: 10, h: 10, vx: vx, vy: (dy - g * T * (T + 1) / 2) / T, dead: false, ignore: e.platform });
+  e.throwCd = rand(130, 200);
+  spawnParticles(sx + 5, sy + 5, '#e2e8f0', 6, 3);
+}
+
+function updatePenguin(e) {
+  e.throwCd = Math.max(0, e.throwCd - 1);
+  if (e.windup > 0) {
+    e.windup--;
+    if (e.windup === 0) throwSnowball(e);
+    return;
+  }
+  e.x += e.vx;
+  if (e.x < e.minX) { e.x = e.minX; e.vx = Math.abs(e.vx); }
+  if (e.x > e.maxX) { e.x = e.maxX; e.vx = -Math.abs(e.vx); }
+  const dx = (player.x + 14) - (e.x + e.w / 2);
+  const dy = (player.y + 19) - (e.y + e.h / 2);
+  e.facing = dx > 0 ? 1 : -1;
+  if (Math.abs(dx) < 520 && Math.abs(dy) < 320 && e.throwCd <= 0) e.windup = 15;
+}
+
+// --- Босс: арена на каждой границе 1000 м ---
+function enterBossArena(restoreCheckpoint) {
+  if (restoreCheckpoint && bossCheckpoint) {
+    timeLeft = bossCheckpoint.timeLeft; hasHelmet = bossCheckpoint.hasHelmet;
+  } else {
+    bossCheckpoint = { timeLeft: timeLeft, hasHelmet: hasHelmet };
+  }
+  bossFight = true;
+  boss = { x: 600, y: 240, w: 80, h: 110, hp: 5, maxHp: 5, state: 'idle', timer: 60, vx: 0, flash: 0, facing: -1, chargeDir: -1 };
+  Object.assign(player, { x: 100, y: 200, vx: 0, vy: 0, grounded: false, groundType: null, facing: 1, jumpsLeft: 2, sx: 1, sy: 1, trail: [] });
+  camX = 0; camY = 0; shake = 0; combo = 0; inSecret = false; secretTimer = 0; boostTimer = 0; invuln = 0; helmetFly = null;
+  gameState = 'playing'; deathReason = '';
+  platforms = [
+    { x: -100, y: 350, w: 1000, h: 50, type: 'ground', baseY: 350, moveAmp: 0, phase: 0, falling: false, timer: 0 },
+    { x: 340, y: 250, w: 100, h: 16, type: 'ice', baseY: 250, moveAmp: 0, phase: 0, falling: false, timer: 0 }
+  ];
+  coins = []; stars = []; enemies = []; portals = []; popups = []; particles = []; rocks = []; snowballs = []; helmets = [];
+  biomeEl.textContent = 'КОРОЛЬ ПИНГВИНОВ'; biomeEl.style.color = '#cdd6f4';
+  distEl.textContent = 'Дистанция: ' + maxDist + ' м | Рекорд: ' + bestDist + ' м';
+}
+
+function exitBossArena() {
+  bossFight = false; boss = null;
+  nextBossAt = (Math.floor(maxDist / 1000) + 1) * 1000;
+  const startX = 60 + maxDist * 30;
+  platforms = []; coins = []; stars = []; enemies = []; portals = []; popups = []; particles = []; rocks = []; snowballs = []; helmets = [];
+  platforms.push({ x: startX - 60, y: 350, w: 400, h: 50, type: 'ground', baseY: 350, moveAmp: 0, phase: 0, falling: false, timer: 0 });
+  cursorX = startX + 340; cursorY = 350; skyCursorX = startX + 350; lastJumperX = -10000;
+  Object.assign(player, { x: startX, y: 200, vx: 0, vy: 0, grounded: false, groundType: null, facing: 1, jumpsLeft: 2, sx: 1, sy: 1, trail: [] });
+  camX = Math.max(0, startX - 260); camY = 0; shake = 0; invuln = 0;
+  distEl.textContent = 'Дистанция: ' + maxDist + ' м | Рекорд: ' + bestDist + ' м';
+  generateWorld();
+}
+
+function spawnBossVolley() {
+  const dir = boss.facing || 1;
+  for (let i = 0; i < 3; i++) {
+    const sx = dir === 1 ? boss.x + boss.w - 6 : boss.x + 6, sy = boss.y + 24;
+    const dx = (player.x + 14) - sx, dy = (player.y + 19) - sy;
+    const T = 55 + i * 7, g = 0.22;
+    const vx = Math.max(-9, Math.min(9, dx / T));
+    const vy = (dy - g * T * (T + 1) / 2) / T + (i - 1) * 1.4;
+    snowballs.push({ x: sx, y: sy, w: 10, h: 10, vx: vx, vy: vy, dead: false, ignore: null });
+  }
+  spawnParticles(boss.x + 20, boss.y + 24, '#e2e8f0', 12, 4);
+}
+
+function bossVictory() {
+  boss.hp = 0; boss.state = 'dead'; boss.timer = 100; shake = 14;
+  spawnParticles(boss.x + 40, boss.y + 50, '#facc15', 30, 6);
+  addTime(30, player.x, player.y - 30, 'ПОБЕДА!');
+  popups.push({ text: 'КОРОЛЬ ПИНГВИНОВ ПОВЕРЖЕН', x: 400, y: 120, life: 100 });
+  if (maxDist > bestDist) bestDist = maxDist;
+  saveRecord();
+}
+
+function bossChooseAttack() {
+  const b = boss;
+  const chargeChance = b.hp < b.maxHp ? 0.5 : 0;
+  if (Math.random() < chargeChance) {
+    b.chargeDir = (player.x + player.w / 2) >= (b.x + b.w / 2) ? 1 : -1;
+    b.state = 'chargeWind'; b.timer = 30; b.facing = b.chargeDir;
+  } else {
+    b.state = 'volleyWind'; b.timer = 40;
+  }
+}
+
+function updateBoss(dt, prevBottom) {
+  if (!boss || gameState !== 'playing') return;
+  const b = boss;
+  if (b.state === 'dead') { b.timer--; if (b.timer <= 0) exitBossArena(); return; }
+  b.facing = (b.state === 'charge' || b.state === 'chargeWind') ? (b.chargeDir || -1) : ((player.x + player.w / 2) >= (b.x + b.w / 2) ? 1 : -1);
+  if (b.flash > 0) b.flash--;
+  if (b.state === 'idle') {
+    b.timer--;
+    if (b.timer <= 0) bossChooseAttack();
+  } else if (b.state === 'volleyWind') {
+    b.timer--;
+    if (b.timer <= 0) { spawnBossVolley(); b.state = 'vulnerable'; b.timer = 90; }
+  } else if (b.state === 'vulnerable') {
+    b.timer--;
+    if (b.timer <= 0) { b.state = 'idle'; b.timer = b.hp <= 1 ? 40 : 50; }
+  } else if (b.state === 'chargeWind') {
+    b.timer--;
+    if (b.timer <= 0) { b.state = 'charge'; b.vx = (b.chargeDir || -1) * (7 + (b.maxHp - b.hp) * 0.35); }
+  } else if (b.state === 'charge') {
+    b.x += b.vx;
+    if ((b.vx < 0 && b.x <= 70) || (b.vx > 0 && b.x >= 700)) {
+      b.x = b.vx < 0 ? 70 : 700; b.vx = 0; b.state = 'stunned'; b.timer = 90;
+    }
+  } else if (b.state === 'stunned') {
+    b.timer--;
+    if (b.timer <= 0) { b.state = 'idle'; b.timer = 50; }
+  } else if (b.state === 'hurt') {
+    b.timer--;
+    if (b.timer <= 0) bossChooseAttack();
+  }
+  if (hit(player, b)) {
+    const weak = b.state === 'idle' || b.state === 'vulnerable' || b.state === 'stunned';
+    const stomped = weak && player.vy > 0 && prevBottom <= b.y + 25;
+    if (stomped) {
+      b.hp--; b.state = 'hurt'; b.timer = 60; b.flash = 20; shake = 10;
+      player.vy = -11; player.jumpsLeft = 1; invuln = Math.max(invuln, 20);
+      spawnParticles(b.x + b.w / 2, b.y + 10, '#facc15', 22, 5);
+      if (b.hp <= 0) bossVictory();
+    } else {
+      const survived = damagePlayer('Король пингвинов!');
+      if (survived) player.vy = -6;
+    }
+  }
+}
+
+function drawBoss() {
+  const b = boss;
+  if (b.state === 'dead') return;
+  const vul = b.state === 'idle' || b.state === 'vulnerable' || b.state === 'stunned';
+  const danger = b.state === 'volleyWind' || b.state === 'chargeWind' || b.state === 'charge';
+  ctx.save();
+  ctx.fillStyle = b.flash > 0 ? '#7f1d1d' : '#0f172a'; ctx.fillRect(b.x, b.y, b.w, b.h);
+  ctx.strokeStyle = 'rgba(15,23,42,0.9)'; ctx.lineWidth = 3; ctx.strokeRect(b.x, b.y, b.w, b.h);
+  ctx.fillStyle = '#e2e8f0'; ctx.fillRect(b.x + 14, b.y + 32, b.w - 28, b.h - 36);
+  ctx.fillStyle = '#f59e0b'; if (b.facing === 1) ctx.fillRect(b.x + b.w - 10, b.y + 30, 18, 10); else ctx.fillRect(b.x - 8, b.y + 30, 18, 10);
+  ctx.fillStyle = '#fff'; ctx.fillRect(b.x + 16, b.y + 10, 8, 8); ctx.fillRect(b.x + 48, b.y + 10, 8, 8);
+  ctx.fillStyle = '#000'; ctx.fillRect(b.x + 19, b.y + 13, 3, 3); ctx.fillRect(b.x + 51, b.y + 13, 3, 3);
+
+  if (b.state === 'volleyWind') {
+    ctx.save();
+    ctx.translate(b.x + b.w / 2, b.y + 2);
+    ctx.rotate((b.facing === 1 ? 1 : -1) * 0.55);
+    ctx.fillStyle = '#0f172a'; ctx.fillRect(-6, -42, 12, 44);
+    ctx.strokeStyle = 'rgba(15,23,42,0.9)'; ctx.lineWidth = 2; ctx.strokeRect(-6, -42, 12, 44);
+    for (let i = 0; i < 3; i++) {
+      ctx.fillStyle = '#e2e8f0'; ctx.beginPath(); ctx.arc((i - 1) * 9, -50, 6, 0, Math.PI * 2); ctx.fill();
+      ctx.lineWidth = 1.5; ctx.strokeStyle = 'rgba(15,23,42,0.7)'; ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  if (vul) {
+    ctx.fillStyle = 'rgba(250,204,21,0.35)'; ctx.fillRect(b.x - 4, b.y - 4, b.w + 8, 34);
+    ctx.fillStyle = '#facc15'; ctx.font = 'bold 22px sans-serif'; ctx.textAlign = 'center';
+    ctx.fillText('▼', b.x + b.w / 2, b.y - 12);
+    ctx.textAlign = 'left';
+    ctx.fillStyle = '#e2e8f0';
+    for (let i = 0; i < 3; i++) { ctx.beginPath(); ctx.arc(b.x + 20 + i * 16, b.y + 72, 4, 0, Math.PI * 2); ctx.fill(); }
+  }
+
+  if (danger) {
+    ctx.fillStyle = '#f38ba8'; ctx.font = 'bold 26px sans-serif'; ctx.textAlign = 'center';
+    ctx.fillText('!', b.x + b.w / 2, b.y - (b.state === 'volleyWind' ? 58 : 18));
+    ctx.textAlign = 'left';
+  }
+
+  ctx.restore();
+}
+
+function initGame() {
+  saveRecord();
+  Object.assign(player, { x: 60, y: 200, vx: 0, vy: 0, grounded: false, groundType: null, facing: 1, jumpsLeft: 2, sx: 1, sy: 1, trail: [] });
+  camX = 0; camY = 0; shake = 0; timeLeft = 30.0; maxDist = 0; combo = 0; cursorX = 0; cursorY = 350; skyCursorX = 350; lastJumperX = -10000; acc = 0;
+  inSecret = false; secretTimer = 0; boostTimer = 0; hasHelmet = false; invuln = 0; helmetFly = null; gameState = 'playing'; deathReason = ''; lastTime = performance.now();
+  boss = null; bossFight = false; bossCheckpoint = null; nextBossAt = 1000;
+  platforms = []; coins = []; stars = []; enemies = []; portals = []; popups = []; particles = []; rocks = []; snowballs = []; helmets = [];
+  timerEl.style.color = '#cdd6f4'; biomeEl.style.color = '#cdd6f4';
+  distEl.textContent = 'Дистанция: 0 м | Рекорд: ' + bestDist + ' м';
+  generateWorld();
+}
+
+const hit = (a, b) => a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
+
+function endGame(reason) {
+  gameState = 'lost'; deathReason = reason; shake = 12;
+  spawnParticles(player.x + 14, player.y + 19, '#f38ba8', 25, 5);
+  saveRecord();
+  biomeEl.textContent = reason; biomeEl.style.color = '#f38ba8';
+  distEl.textContent = 'Дистанция: ' + maxDist + ' м | Рекорд: ' + bestDist + ' м';
+}
+
+function damagePlayer(reason) {
+  if (invuln > 0) return true;
+  if (hasHelmet) {
+    hasHelmet = false; invuln = 90; shake = 8;
+    player.vy = -6; player.vx = 0;
+    helmetFly = { x: player.x + player.w / 2 - 9, y: player.y - 4, vx: player.facing === 1 ? -2.5 : 2.5, vy: -7, rot: 0, life: 45 };
+    spawnParticles(player.x + 14, player.y + 4, '#94a3b8', 16, 4);
+    popups.push({ text: 'ШЛЕМ СБИТ!', x: player.x - 20, y: player.y - 20, life: 50 });
+    return true;
+  }
+  endGame(reason);
+  return false;
+}
+
+function update(dt) {
+  if (gameState !== 'playing') {
+    for (let pt of particles) { pt.x += pt.vx; pt.y += pt.vy; pt.vy += 0.2; pt.life--; }
+    particles = particles.filter(p => p.life > 0);
+    if (shake > 0) shake *= 0.85;
+    return;
+  }
+  animTick += dt * 12;
+  if (invuln > 0) invuln--;
+  if (helmetFly) {
+    helmetFly.x += helmetFly.vx; helmetFly.y += helmetFly.vy; helmetFly.vy += 0.35; helmetFly.rot += 0.25; helmetFly.life--;
+    if (helmetFly.life <= 0) helmetFly = null;
+  }
+  if (shake > 0) shake *= 0.85;
+  player.sx += (1 - player.sx) * 0.2; player.sy += (1 - player.sy) * 0.2;
+
+  if (isBoosted()) {
+    boostTimer = Math.max(0, boostTimer - dt);
+    if (Math.random() < 0.45) particles.push({ x: player.x + rand(0, 28), y: player.y + rand(0, 38), vx: -player.vx*0.3, vy: -0.5, life: 16, maxLife: 16, color: '#facc15', size: 4 });
+  }
+
+  if (inSecret) { secretTimer -= dt; if (secretTimer <= 0) { exitSecretRoom(); return; } }
+  else if (!isBoosted()) { timeLeft = Math.max(0, timeLeft - dt); }
+
+  if (inSecret) {
+    timerEl.textContent = 'Секрет: ' + secretTimer.toFixed(1) + ' с';
+    timerEl.style.color = '#e879f9';
+  } else {
+    timerEl.textContent = 'Время: ' + timeLeft.toFixed(1) + ' с';
+    timerEl.style.color = timeLeft <= 4.0 ? '#f38ba8' : '#a6e3a1';
+  }
+  const biome = getBiome();
+  if (bossFight) {
+    biomeEl.textContent = 'КОРОЛЬ ПИНГВИНОВ';
+    biomeEl.style.color = '#cdd6f4';
+  } else if (inSecret) {
+    biomeEl.textContent = 'Мир: ' + biome.name;
+    biomeEl.style.color = '#e879f9';
+  } else {
+    biomeEl.textContent = isBoosted() ? 'УСКОРЕНИЕ: ' + boostTimer.toFixed(1) + ' с' : 'Мир: ' + biome.name;
+    biomeEl.style.color = isBoosted() ? '#facc15' : '#cdd6f4';
+  }
+
+  for (let p of platforms) {
+    const prevY = p.y;
+    if (p.moveAmp > 0) { p.phase += 0.04; p.y = p.baseY + Math.sin(p.phase) * p.moveAmp; }
+    if (p.falling) { p.timer++; if (p.timer > 22) p.y += 6; }
+    const dy = p.y - prevY;
+    if (dy !== 0 && player.x + player.w > p.x && player.x < p.x + p.w) {
+      if (Math.abs((player.y + player.h) - prevY) <= 6 || (dy < 0 && player.y + player.h > p.y && player.y + player.h <= prevY + 8)) player.y = p.y - player.h;
+    }
+  }
+
+  const curSpeed = isBoosted() ? player.speed * 1.5 : player.speed;
+  const iceWorld = !!biome.ice;
+  const icy = !bossFight && iceWorld && player.grounded && (player.groundType === 'ground' || player.groundType === 'solid');
+  let dir = 0;
+  if (keys['ArrowLeft'] || keys['KeyA']) dir = -1;
+  else if (keys['ArrowRight'] || keys['KeyD']) dir = 1;
+  if (dir !== 0) {
+    player.facing = dir;
+    if (icy) {
+      const accel = 0.45;
+      player.vx += Math.max(-accel, Math.min(accel, dir * curSpeed - player.vx));
+    } else player.vx = dir * curSpeed;
+  } else if (icy) {
+    const fr = 0.2;
+    if (Math.abs(player.vx) <= fr) player.vx = 0;
+    else player.vx -= Math.sign(player.vx) * fr;
+  } else player.vx = 0;
+
+  if (icy && dir === 0 && Math.abs(player.vx) > 1 && Math.random() < 0.5) {
+    particles.push({ x: player.x + 14, y: player.y + player.h, vx: -Math.sign(player.vx) * (0.5 + Math.random()), vy: -Math.random() * 1.2, life: 16, maxLife: 16, color: 'rgba(224,242,254,0.85)', size: rand(2, 4) });
+  }
+
+  if (player.grounded && Math.abs(player.vx) > 0 && Math.random() < 0.3) particles.push({ x: player.x + 14, y: player.y + player.h, vx: -player.vx*0.2, vy: -0.8, life: 14, maxLife: 14, color: 'rgba(255,255,255,0.5)', size: 4 });
+
+  player.x = Math.max(camX, player.x + player.vx);
+  if (bossFight) player.x = Math.min(VIEW_W - player.w, player.x);
+  for (let p of platforms) {
+    if (p.type === 'cloud' || p.type === 'ice') continue;
+    if (hit(player, p)) {
+      const overlapBottom = (player.y + player.h) - p.y;
+      if (overlapBottom > 0 && overlapBottom <= 8 && player.vy >= 0) player.y = p.y - player.h;
+      else { player.x = player.vx > 0 ? p.x - player.w : p.x + p.w; player.vx = 0; }
+    }
+  }
+
+  const wasGrounded = player.grounded, prevBottom = player.y + player.h;
+  player.vy += biome.grav; player.y += player.vy; player.grounded = false;
+
+  for (let p of platforms) {
+    if (hit(player, p)) {
+      if (p.type === 'cloud' || p.type === 'ice') {
+        if (player.vy >= 0 && prevBottom <= p.y + 8) { player.y = p.y - player.h; player.grounded = true; player.groundType = p.type; player.jumpsLeft = 2; player.vy = 0; combo = 0; }
+      } else if (player.vy >= 0) {
+        player.y = p.y - player.h; player.grounded = true; player.groundType = p.type; player.jumpsLeft = 2; combo = 0;
+        if (p.type === 'spring') { player.vy = isBoosted() ? -21 : -17.5; player.grounded = false; player.jumpsLeft = 1; player.sx = 0.7; player.sy = 1.35; shake = 6; spawnParticles(player.x + 14, p.y, '#ef4444', 12, 4); }
+        else { if (!wasGrounded && player.vy > 4) { player.sx = 1.25; player.sy = 0.75; } player.vy = 0; if (p.type === 'fragile') p.falling = true; }
+      } else if (player.vy < 0) { player.y = p.y + p.h; player.vy = 0; }
+    }
+  }
+  if (isBoosted()) { player.trail.push({ x: player.x, y: player.y, sx: player.sx, sy: player.sy }); if (player.trail.length > 7) player.trail.shift(); }
+  else player.trail = [];
+
+  if (player.y > 420) { if (inSecret) exitSecretRoom(); else { endGame('Вы упали в пропасть!'); return; } }
+  for (let pt of portals) { if (!pt.used && hit(player, pt)) { pt.used = true; enterSecretRoom(); return; } }
+
+  if (bossFight) {
+    updateBoss(dt, prevBottom);
+    if (gameState !== 'playing') return;
+  }
+
+  for (let c of coins) {
+    if (!c.collected && player.x < c.x + 15 && player.x + player.w > c.x && player.y < c.y + 15 && player.y + player.h > c.y) {
+      c.collected = true; spawnParticles(c.x + 7, c.y + 7, c.val > 1 ? '#38bdf8' : '#facc15', 10, 3); addTime(c.val, c.x, c.y, '');
+    }
+  }
+
+  for (let st of stars) {
+    if (!st.collected && player.x < st.x + 20 && player.x + player.w > st.x && player.y < st.y + 20 && player.y + player.h > st.y) {
+      st.collected = true; boostTimer = 10.0; shake = 8; spawnParticles(st.x + 10, st.y + 10, '#facc15', 22, 5); popups.push({ text: 'УСКОРЕНИЕ x1.5 (10с)!', x: st.x - 30, y: st.y - 10, life: 55 });
+    }
+  }
+
+  for (let hm of helmets) {
+    if (!hm.collected && !hasHelmet && hit(player, hm)) {
+      hm.collected = true; hasHelmet = true; shake = 5;
+      spawnParticles(hm.x + 9, hm.y + 8, '#94a3b8', 16, 4);
+      popups.push({ text: 'ШЛЕМ!', x: hm.x, y: hm.y - 10, life: 45 });
+    }
+  }
+
+  for (let e of enemies) {
+    if (!e.alive) continue;
+    if (e.kind === 'jumper') {
+      updateJumper(e);
+    } else if (e.kind === 'penguin') {
+      updatePenguin(e);
+    } else {
+      e.x += e.vx; if (e.x <= e.minX || e.x >= e.maxX) e.vx *= -1;
+      if (e.kind === 'flyer') { e.phase += 0.06; e.y = e.baseY + Math.sin(e.phase) * 28; }
+    }
+    if (hit(player, e)) {
+      const stomped = player.vy > 0 && prevBottom <= e.y + 15;
+      if (isBoosted()) { e.alive = false; shake = 6; spawnParticles(e.x + 14, e.y + 14, '#facc15', 18, 6); addTime(1, e.x, e.y, 'СНЕСЕН!'); }
+      else if (stomped && e.kind !== 'spiky') {
+        e.alive = false; player.vy = -10.5; player.jumpsLeft = 1; player.sx = 0.75; player.sy = 1.25; shake = 7;
+        spawnParticles(e.x + 14, e.y + 14, e.kind === 'flyer' ? '#c084fc' : '#f87171', 16, 5);
+        combo++; const bonus = COMBO_BONUS[Math.min(combo - 1, COMBO_BONUS.length - 1)]; addTime(bonus, e.x, e.y, combo > 1 ? 'КОМБО' : '');
+      } else { const survived = damagePlayer(e.kind === 'spiky' ? 'Напоролись на шипы!' : 'Столкновение с врагом!'); if (survived) continue; return; }
+    }
+  }
+
+  for (let r of rocks) {
+    r.vy = Math.min(9, r.vy + 0.35);
+    r.x += r.vx; r.y += r.vy;
+    if (hit(player, r)) {
+      if (isBoosted()) { r.dead = true; shake = 4; spawnParticles(r.x + 6, r.y + 6, '#cbd5e1', 10, 4); }
+      else if (damagePlayer('Сбит камнем!')) { r.dead = true; spawnParticles(r.x + 6, r.y + 6, '#94a3b8', 8, 3); } else return;
+    } else {
+      for (let p of platforms) {
+        if (p.type === 'cloud') continue;
+        if (hit(r, p)) { r.dead = true; spawnParticles(r.x + 6, r.y + 6, '#94a3b8', 8, 3); break; }
+      }
+    }
+  }
+  rocks = rocks.filter(r => !r.dead && r.y < 470 && r.x > camX - 250);
+
+  for (let r of snowballs) {
+    r.vy = Math.min(8, r.vy + 0.22);
+    r.x += r.vx; r.y += r.vy;
+    if (hit(player, r)) {
+      if (isBoosted()) { r.dead = true; shake = 4; spawnParticles(r.x + 5, r.y + 5, '#e2e8f0', 10, 4); }
+      else if (damagePlayer('Снежком!')) { r.dead = true; spawnParticles(r.x + 5, r.y + 5, '#e2e8f0', 8, 3); } else return;
+    } else {
+      for (let p of platforms) {
+        if (p.type === 'cloud' || p === r.ignore) continue;
+        if (hit(r, p)) { r.dead = true; spawnParticles(r.x + 5, r.y + 5, '#cbd5e1', 8, 3); break; }
+      }
+    }
+  }
+  snowballs = snowballs.filter(r => !r.dead && r.y < 470 && r.x > camX - 250);
+
+  if (!inSecret && timeLeft <= 0) { endGame('Время вышло!'); return; }
+
+  for (let pop of popups) { pop.y -= 1; pop.life--; }
+  for (let pt of particles) { pt.x += pt.vx; pt.y += pt.vy; pt.vy += 0.15; pt.life--; }
+  particles = particles.filter(p => p.life > 0);
+  if (bossFight) {
+    camX = 0; camY = 0;
+  } else {
+    if (player.x > camX + 260) camX = player.x - 260;
+    camY += (Math.min(0, Math.max(-280, player.y - 180)) - camY) * 0.1;
+
+    if (!inSecret) {
+      maxDist = Math.max(maxDist, Math.floor((player.x - 60) / 30));
+      if (maxDist > bestDist) bestDist = maxDist;
+      distEl.textContent = 'Дистанция: ' + maxDist + ' м | Рекорд: ' + bestDist + ' м';
+      if (maxDist >= nextBossAt) { enterBossArena(); return; }
+      generateWorld();
+    }
+  }
+}
+
+function drawPlayer(px, py, sx, sy, alpha = 1, tint = null) {
+  ctx.save(); ctx.globalAlpha = alpha;
+  const w = player.w * sx, h = player.h * sy, dx = px + (player.w - w) / 2, dy = py + (player.h - h);
+  const runOff = player.grounded && Math.abs(player.vx) > 0 ? Math.sin(animTick * 1.5) * 4 : 0;
+  if (tint) { ctx.fillStyle = tint; ctx.fillRect(dx, dy, w, h); ctx.restore(); return; }
+  ctx.fillStyle = '#451a03'; ctx.fillRect(dx + 3 + runOff, dy + h - 6, 9, 6); ctx.fillRect(dx + w - 12 - runOff, dy + h - 6, 9, 6);
+  ctx.fillStyle = isBoosted() ? '#facc15' : '#dc2626'; ctx.fillRect(dx + 2, dy + 8, w - 4, h - 14);
+  ctx.fillStyle = isBoosted() ? '#f97316' : '#2563eb'; ctx.fillRect(dx + 3, dy + h * 0.55, w - 6, h * 0.3);
+  ctx.fillStyle = '#fed7aa'; ctx.fillRect(dx + 4, dy + 4, w - 8, 12);
+  if (hasHelmet) {
+    ctx.fillStyle = '#94a3b8'; ctx.fillRect(dx + 1, dy - 2, w - 2, 7);
+    ctx.fillStyle = '#64748b'; ctx.fillRect(dx + 1, dy + 4, w - 2, 2);
+    ctx.fillStyle = '#e2e8f0'; ctx.fillRect(dx + 4, dy - 1, 5, 2);
+    ctx.fillStyle = '#0f172a'; ctx.fillRect(player.facing === 1 ? dx + w - 4 : dx - 4, dy + 1, 5, 3);
+  } else {
+    ctx.fillStyle = '#78350f'; ctx.fillRect(dx + 3, dy, w - 6, 5);
+  }
+  ctx.fillStyle = '#0f172a'; ctx.fillRect(player.facing === 1 ? dx + w - 9 : dx + 6, dy + 7, 3, 4);
+  ctx.restore();
+}
+
+function drawStar(x, y, r) {
+  ctx.save(); ctx.translate(x, y); ctx.rotate(Math.sin(animTick * 0.4) * 0.25); ctx.fillStyle = '#facc15'; ctx.beginPath();
+  for (let i = 0; i < 5; i++) {
+    ctx.lineTo(Math.cos((18 + i * 72) * Math.PI / 180) * r, -Math.sin((18 + i * 72) * Math.PI / 180) * r);
+    ctx.lineTo(Math.cos((54 + i * 72) * Math.PI / 180) * (r * 0.45), -Math.sin((54 + i * 72) * Math.PI / 180) * (r * 0.45));
+  }
+  ctx.closePath(); ctx.fill(); ctx.lineWidth = 2; ctx.strokeStyle = 'rgba(15,23,42,0.55)'; ctx.stroke(); ctx.restore();
+}
+
+function draw() {
+  const biome = getBiome();
+  const grad = ctx.createLinearGradient(0, 0, 0, VIEW_H); grad.addColorStop(0, biome.s1); grad.addColorStop(1, biome.s2);
+  ctx.fillStyle = grad; ctx.fillRect(0, 0, VIEW_W, VIEW_H);
+
+  if (biome.stars) {
+    ctx.fillStyle = 'rgba(226,232,240,0.6)';
+    for (let i = 0; i < 42; i++) {
+      const sx = ((i * 211 + 37 - camX * 0.04) % 900 + 900) % 900 - 50;
+      const sy = ((i * 73 + 19) % 300) - camY * 0.04;
+      const sz = i % 5 === 0 ? 2 : 1;
+      ctx.fillRect(sx, sy, sz, sz);
+    }
+  }
+
+  ctx.fillStyle = 'rgba(255,255,255,0.18)';
+  for (let c of bgClouds) ctx.fillRect(((c.x - camX * c.spd) % 950 + 950) % 950 - 100, c.y - camY * 0.15, c.w, 20);
+  ctx.fillStyle = biome.hill; ctx.globalAlpha = 0.25;
+  for (let i = -1; i < 6; i++) {
+    const hx = i * 240 - ((camX * 0.3) % 240);
+    ctx.beginPath(); ctx.moveTo(hx, 400); ctx.lineTo(hx + 120, 210 - camY * 0.2); ctx.lineTo(hx + 240, 400); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+
+  ctx.save();
+  ctx.translate(-camX + (shake > 0.3 ? (Math.random() - 0.5) * shake : 0), -camY + (shake > 0.3 ? (Math.random() - 0.5) * shake : 0));
+
+  for (let p of platforms) {
+    if (p.type === 'spring') { ctx.fillStyle = '#cbd5e1'; ctx.fillRect(p.x + 12, p.y + 8, p.w - 24, p.h - 8); ctx.fillStyle = '#ef4444'; ctx.fillRect(p.x, p.y, p.w, 9); }
+    else if (p.type === 'fragile') { ctx.fillStyle = p.falling ? '#f87171' : '#f59e0b'; ctx.fillRect(p.x, p.y, p.w, p.h); ctx.strokeStyle = '#78350f'; ctx.strokeRect(p.x + 2, p.y + 2, p.w - 4, p.h - 4); }
+    else if (p.type === 'cloud') { ctx.fillStyle = 'rgba(255,255,255,0.9)'; ctx.fillRect(p.x, p.y, p.w, p.h); ctx.lineWidth = 2; ctx.strokeStyle = 'rgba(71,85,105,0.45)'; ctx.strokeRect(p.x, p.y, p.w, p.h); }
+    else if (p.type === 'ice') { ctx.fillStyle = '#bae6fd'; ctx.fillRect(p.x, p.y, p.w, p.h); ctx.fillStyle = '#e0f2fe'; ctx.fillRect(p.x, p.y, p.w, 4); ctx.lineWidth = 2; ctx.strokeStyle = 'rgba(71,85,105,0.65)'; ctx.strokeRect(p.x, p.y, p.w, p.h); }
+    else { ctx.fillStyle = biome.gnd; ctx.fillRect(p.x, p.y, p.w, p.h); ctx.fillStyle = biome.top; ctx.fillRect(p.x, p.y, p.w, 8); }
+  }
+
+  for (let pt of portals) if (!pt.used) {
+    const pulse = Math.sin(animTick) * 3;
+    ctx.fillStyle = 'rgba(168, 85, 247, 0.45)'; ctx.beginPath(); ctx.ellipse(pt.x + 18, pt.y + 25, Math.max(4, 22 + pulse), 30 + pulse, 0, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#2dd4bf'; ctx.beginPath(); ctx.ellipse(pt.x + 18, pt.y + 25, Math.max(3, 11 - pulse * 0.5), 18, 0, 0, Math.PI * 2); ctx.fill();
+  }
+
+  for (let c of coins) if (!c.collected) {
+    const r = (c.val > 1 ? 8 : 6.5) + Math.sin(animTick * 0.8 + c.x) * 1;
+    ctx.fillStyle = c.val > 1 ? '#38bdf8' : '#facc15'; ctx.beginPath(); ctx.arc(c.x + 7, c.y + 7, r, 0, Math.PI * 2); ctx.fill();
+    ctx.lineWidth = 2; ctx.strokeStyle = 'rgba(15,23,42,0.65)'; ctx.stroke();
+    ctx.fillStyle = '#fff'; ctx.beginPath(); ctx.arc(c.x + 5, c.y + 5, r * 0.3, 0, Math.PI * 2); ctx.fill();
+  }
+
+  for (let st of stars) if (!st.collected) drawStar(st.x + 10, st.y + 10, 12 + Math.sin(animTick) * 1.5);
+
+  for (let hm of helmets) if (!hm.collected) {
+    const bob = Math.sin(animTick * 0.8 + hm.x) * 2;
+    ctx.fillStyle = '#94a3b8'; ctx.beginPath(); ctx.arc(hm.x + 9, hm.y + 9 + bob, 9, Math.PI, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = '#64748b'; ctx.fillRect(hm.x + 1, hm.y + 8 + bob, 16, 5);
+    ctx.fillStyle = '#e2e8f0'; ctx.fillRect(hm.x + 4, hm.y + 4 + bob, 4, 2);
+    ctx.lineWidth = 1.5; ctx.strokeStyle = 'rgba(15,23,42,0.6)'; ctx.strokeRect(hm.x + 1, hm.y + 8 + bob, 16, 5);
+  }
+
+  for (let e of enemies) if (e.alive) {
+    ctx.lineWidth = 2; ctx.strokeStyle = 'rgba(15,23,42,0.75)';
+    if (e.kind === 'flyer') {
+      const flap = Math.sin(animTick * 2) * 5;
+      ctx.fillStyle = '#f3e8ff'; ctx.fillRect(e.x - 8, e.y + 6 + flap, 10, 5); ctx.fillRect(e.x + e.w - 2, e.y + 6 + flap, 10, 5);
+      ctx.fillStyle = '#9333ea'; ctx.fillRect(e.x, e.y, e.w, e.h); ctx.strokeRect(e.x, e.y, e.w, e.h);
+    } else if (e.kind === 'spiky') {
+      ctx.fillStyle = '#1e293b'; ctx.fillRect(e.x, e.y + 6, e.w, e.h - 6); ctx.strokeRect(e.x, e.y + 6, e.w, e.h - 6);
+      ctx.fillStyle = '#f43f5e';
+      for (let sx = e.x + 2; sx < e.x + e.w - 4; sx += 8) {
+        ctx.beginPath(); ctx.moveTo(sx, e.y + 6); ctx.lineTo(sx + 4, e.y - 5); ctx.lineTo(sx + 8, e.y + 6); ctx.closePath(); ctx.fill();
+        ctx.lineWidth = 1.5; ctx.strokeStyle = 'rgba(15,23,42,0.6)'; ctx.stroke();
+      }
+    } else if (e.kind === 'penguin') {
+      const wu = e.windup > 0;
+      ctx.fillStyle = wu ? '#fde047' : '#0f172a'; ctx.fillRect(e.x, e.y, e.w, e.h); ctx.strokeRect(e.x, e.y, e.w, e.h);
+      ctx.fillStyle = '#e2e8f0'; ctx.fillRect(e.x + 5, e.y + 12, e.w - 10, e.h - 16);
+      ctx.fillStyle = '#f59e0b'; ctx.fillRect(e.facing === 1 ? e.x + e.w - 3 : e.x - 3, e.y + 10, 6, 5);
+      ctx.fillRect(e.x + 3, e.y + e.h - 4, 8, 4); ctx.fillRect(e.x + e.w - 11, e.y + e.h - 4, 8, 4);
+    } else if (e.kind === 'jumper') {
+      const wu = e.windup > 0;
+      ctx.fillStyle = wu ? '#fde047' : '#dbeafe'; ctx.fillRect(e.x, e.y, e.w, e.h); ctx.strokeRect(e.x, e.y, e.w, e.h);
+      ctx.fillStyle = '#6366f1'; ctx.fillRect(e.x + 3, e.y + e.h * 0.55, e.w - 6, e.h * 0.3);
+      ctx.fillStyle = wu ? '#fde047' : '#dbeafe'; ctx.fillRect(e.x + 4, e.y - 6, 5, 8); ctx.fillRect(e.x + e.w - 9, e.y - 6, 5, 8);
+    } else { ctx.fillStyle = '#dc2626'; ctx.fillRect(e.x, e.y, e.w, e.h); ctx.strokeRect(e.x, e.y, e.w, e.h); }
+    ctx.fillStyle = '#fff'; ctx.fillRect(e.x + 5, e.y + 8, 5, 5); ctx.fillRect(e.x + 18, e.y + 8, 5, 5);
+    ctx.fillStyle = '#000'; ctx.fillRect(e.x + (e.vx > 0 ? 7 : 5), e.y + 9, 3, 3); ctx.fillRect(e.x + (e.vx > 0 ? 20 : 18), e.y + 9, 3, 3);
+  }
+
+  for (let r of rocks) {
+    ctx.fillStyle = '#64748b'; ctx.beginPath(); ctx.arc(r.x + 6, r.y + 6, 6, 0, Math.PI * 2); ctx.fill();
+    ctx.lineWidth = 1.5; ctx.strokeStyle = 'rgba(15,23,42,0.8)'; ctx.stroke();
+  }
+
+  for (let r of snowballs) {
+    ctx.fillStyle = '#e2e8f0'; ctx.beginPath(); ctx.arc(r.x + 5, r.y + 5, 5, 0, Math.PI * 2); ctx.fill();
+    ctx.lineWidth = 1.5; ctx.strokeStyle = 'rgba(15,23,42,0.7)'; ctx.stroke();
+  }
+
+  if (bossFight && boss) drawBoss();
+  if (isBoosted()) player.trail.forEach((t, idx) => drawPlayer(t.x, t.y, t.sx, t.sy, (idx + 1) * 0.06, '#facc15'));
+  if (gameState === 'playing') drawPlayer(player.x, player.y, player.sx, player.sy, invuln > 0 && (Math.floor(invuln / 5) % 2) ? 0.35 : 1);
+
+  if (helmetFly) {
+    ctx.save(); ctx.translate(helmetFly.x + 9, helmetFly.y + 8); ctx.rotate(helmetFly.rot); ctx.globalAlpha = Math.max(0, helmetFly.life / 45);
+    ctx.fillStyle = '#94a3b8'; ctx.fillRect(-9, -6, 18, 6);
+    ctx.fillStyle = '#64748b'; ctx.fillRect(-7, 0, 14, 3);
+    ctx.restore();
+  }
+
+  for (let pt of particles) { ctx.globalAlpha = pt.life / pt.maxLife; ctx.fillStyle = pt.color; ctx.fillRect(pt.x, pt.y, pt.size, pt.size); }
+  ctx.globalAlpha = 1; ctx.fillStyle = '#fff'; ctx.font = 'bold 16px sans-serif';
+  for (let pop of popups) ctx.fillText(pop.text, pop.x, pop.y);
+  ctx.restore();
+
+  if (bossFight && boss) {
+    ctx.fillStyle = '#f38ba8'; ctx.font = 'bold 16px sans-serif'; ctx.textAlign = 'center';
+    ctx.fillText('КОРОЛЬ ПИНГВИНОВ', 400, 26);
+    const pipW = 26, gap = 8;
+    const total = boss.maxHp * pipW + (boss.maxHp - 1) * gap;
+    const pipStartX = VIEW_W / 2 - total / 2;
+    for (let i = 0; i < boss.maxHp; i++) {
+      ctx.fillStyle = i < boss.hp ? '#f38ba8' : '#475569';
+      ctx.fillRect(pipStartX + i * (pipW + gap), 34, pipW, 7);
+    }
+    ctx.textAlign = 'left';
+  }
+
+  if (gameState === 'lost') {
+    ctx.fillStyle = 'rgba(11, 11, 18, 0.78)'; ctx.fillRect(0, 0, VIEW_W, VIEW_H);
+    ctx.fillStyle = '#1e1e2e'; ctx.strokeStyle = '#f38ba8'; ctx.lineWidth = 3;
+    ctx.fillRect(210, 95, 380, 210); ctx.strokeRect(210, 95, 380, 210);
+    ctx.textAlign = 'center'; ctx.fillStyle = '#f38ba8'; ctx.font = 'bold 28px sans-serif'; ctx.fillText('ИГРА ОКОНЧЕНА', 400, 142);
+    ctx.fillStyle = '#cdd6f4'; ctx.font = '16px sans-serif'; ctx.fillText(deathReason, 400, 174);
+    ctx.fillStyle = '#facc15'; ctx.font = 'bold 18px sans-serif'; ctx.fillText('Дистанция: ' + maxDist + ' м  |  Рекорд: ' + bestDist + ' м', 400, 212);
+    ctx.fillStyle = '#a6e3a1'; ctx.font = '15px sans-serif'; ctx.fillText(bossFight ? 'Нажмите R, чтобы повторить бой' : 'Нажмите R или Пробел, чтобы начать заново', 400, 262);
+    ctx.textAlign = 'left';
+  }
+
+  if (paused) {
+    ctx.fillStyle = 'rgba(11, 11, 18, 0.85)'; ctx.fillRect(0, 0, VIEW_W, VIEW_H);
+    ctx.textAlign = 'center'; ctx.fillStyle = '#cdd6f4'; ctx.font = 'bold 34px sans-serif'; ctx.fillText('ПАУЗА', 400, 195);
+    ctx.fillStyle = '#a6e3a1'; ctx.font = '15px sans-serif'; ctx.fillText('Нажмите PAUSE, чтобы продолжить', 400, 235);
+    ctx.textAlign = 'left';
+  }
+}
+
+const STEP = 1 / 60;
+let acc = 0;
+function loop(now) {
+  const dt = Math.min((now - lastTime) / 1000, 0.25); lastTime = now;
+  if (paused) { acc = 0; } // на паузе мир не идёт, при возобновлении без рывка
+  else {
+    acc += dt;
+    let guard = 0;
+    while (acc >= STEP && guard++ < 8) { update(STEP); acc -= STEP; }
+    if (acc > 0.25) acc = 0.25;
+  }
+  draw();
+  requestAnimationFrame(loop);
+}
+function doJump() {
+  if (gameState !== 'playing' || paused || player.jumpsLeft <= 0) return;
+  const isDouble = !player.grounded;
+  player.vy = isBoosted() ? player.jump * 1.25 : player.jump;
+  player.grounded = false; player.jumpsLeft--; player.sx = 0.72; player.sy = 1.3;
+  spawnParticles(player.x + 14, player.y + player.h, isDouble ? '#38bdf8' : '#ffffff', isDouble ? 14 : 8, 3);
+}
+const GAME_KEYS = new Set(['Space', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'KeyW', 'KeyA', 'KeyS', 'KeyD']);
+window.addEventListener('keydown', e => {
+  if (GAME_KEYS.has(e.code)) e.preventDefault();
+  const wasDown = !!keys[e.code];
+  keys[e.code] = true;
+  if (paused) { if (!wasDown && e.code === 'Pause') paused = false; return; } // на паузе работает только PAUSE
+  if (!wasDown && e.code === 'Pause' && gameState === 'playing') { paused = true; return; }
+  if (gameState === 'lost') {
+    if (!wasDown && (e.code === 'KeyR' || e.code === 'Space')) {
+      if (bossFight) enterBossArena(true); else initGame();
+    }
+    return;
+  }
+  if (!wasDown && (e.code === 'Space' || e.code === 'ArrowUp' || e.code === 'KeyW')) doJump();
+  if (!wasDown && e.code === 'KeyR') { if (bossFight) enterBossArena(true); else initGame(); }
+});
+window.addEventListener('keyup', e => keys[e.code] = false);
+window.addEventListener('mousedown', e => { if (e.button === 0) doJump(); }); // ЛКМ — прыжок
+window.addEventListener('blur', () => { keys = {}; });
+window.addEventListener('pagehide', saveRecord);
+initGame(); requestAnimationFrame(loop);
+</script>
+</body>
+</html>
+
